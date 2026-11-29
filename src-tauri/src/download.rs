@@ -221,7 +221,8 @@ impl DownloadJob {
         *self.last_error.lock().unwrap() = None;
         let collection = links::is_collection(&self.o.url);
         // TikTok captions run long and Instagram titles repeat ("Video by ..."), so those get a shortened title plus the post id.
-        let name = if links::is_youtube(&self.o.url) { "%(title)s.%(ext)s" } else { "%(title).80B [%(id)s].%(ext)s" };
+        // Direct files have no title of their own, so their file name is used as is.
+        let name = if matches!(links::platform(&self.o.url), Some(links::YOUTUBE | links::DIRECT)) { "%(title)s.%(ext)s" } else { "%(title).80B [%(id)s].%(ext)s" };
         let mut a = process::ytdlp_args(mode == 1);
         let output = if collection { format!("%(playlist_title,playlist_id|Playlist)s/{name}") } else { name.to_string() };
         a.extend(

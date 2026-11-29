@@ -5,6 +5,7 @@ Paste a link, press **Download**. It works out which site the link is from by it
 
 - **Video:** H.264 MP4 or MKV that plays everywhere, up to 4K
 - **Audio:** MP3, or the original M4A (fastest)
+- Direct video links from any site (`.mp4`, `.webm`, `.m3u8` and similar)
 - Playlists, channels and TikTok profiles download into their own folder
 - Light and dark mode follow your system theme
 - Uses your GPU (NVIDIA, Intel, AMD, Apple) when a video needs converting
@@ -58,7 +59,7 @@ The first run downloads yt-dlp, ffmpeg and deno for your platform into `src-taur
 Bump `version` in `package.json`, `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, then push a tag:
 
 ```sh
-git tag v2.0.1 && git push origin v2.0.1
+git tag v2.1.0 && git push origin v2.1.0
 ```
 
 GitHub Actions builds the Windows, macOS and Linux installers and publishes them as a release.

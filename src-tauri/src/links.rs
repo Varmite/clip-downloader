@@ -5,11 +5,15 @@ use url::Url;
 pub const YOUTUBE: &str = "YouTube";
 pub const TIKTOK: &str = "TikTok";
 pub const INSTAGRAM: &str = "Instagram";
+/// A plain link straight to a video file or stream on any site.
+pub const DIRECT: &str = "Video file";
 
 static SHORT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new("^/([A-Za-z0-9_-]{11})$").unwrap());
 static PATH_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("^/(?:shorts|live|embed|v|e)/([A-Za-z0-9_-]{11})(?:/|$)").unwrap());
 static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[A-Za-z0-9_-]{11}$").unwrap());
+static VIDEO_FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\.(mp4|m4v|webm|mkv|mov|avi|flv|wmv|3gp|m3u8|mpd)$").unwrap());
 static TIKTOK_PROFILE: LazyLock<Regex> = LazyLock::new(|| Regex::new("^/@[^/]+/?$").unwrap());
 
 /// Turns pasted text into a full http(s) link, or None if it can't be one.
@@ -31,7 +35,7 @@ fn is_host(h: &str, domain: &str) -> bool {
     h == domain || h.ends_with(&format!(".{domain}"))
 }
 
-/// Works out which site a link is from: YouTube, TikTok, Instagram, or None for anything else.
+/// Works out which site a link is from: YouTube, TikTok, Instagram, a direct video file, or None for anything else.
 pub fn platform(url: &str) -> Option<&'static str> {
     let u = Url::parse(url).ok()?;
     let h = u.host_str()?.to_ascii_lowercase();
@@ -41,6 +45,8 @@ pub fn platform(url: &str) -> Option<&'static str> {
         Some(TIKTOK)
     } else if is_host(&h, "instagram.com") || h == "instagr.am" {
         Some(INSTAGRAM)
+    } else if VIDEO_FILE.is_match(u.path()) {
+        Some(DIRECT)
     } else {
         None
     }
@@ -87,6 +93,9 @@ mod tests {
         assert_eq!(platform(&n("https://www.instagram.com/reel/CqJ8fFPOZ9J/")), Some(INSTAGRAM));
         assert_eq!(platform(&n("https://instagr.am/p/abc/")), Some(INSTAGRAM));
         assert_eq!(platform(&n("https://notyoutube.com/watch")), None);
+        assert_eq!(platform(&n("https://cdn.example.com/clips/a.MP4?token=1")), Some(DIRECT));
+        assert_eq!(platform(&n("example.com/live/index.m3u8")), Some(DIRECT));
+        assert_eq!(platform(&n("https://example.com/mp4")), None);
         assert_eq!(normalize("not a link"), None);
     }
 
