@@ -6,3 +6,8 @@ legacy/windows-winforms/dist/
 legacy/windows-winforms/deps/
 .DS_Store
 Thumbs.db
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.jks

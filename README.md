@@ -24,6 +24,7 @@ Get the latest version from the **[Releases page](../../releases/latest)**:
 | Ubuntu / Debian | `…_amd64.deb` |
 | Fedora / openSUSE | `…x86_64.rpm` |
 | Any Linux | `…_amd64.AppImage` |
+| Android 10+ | `Clip-Downloader-…-android-arm64-v8a.apk` (most phones), `…-armeabi-v7a.apk` (older phones), `…-x86_64.apk` (emulators, Chromebooks) |
 
 The installers aren't code-signed yet, so your system may warn you the first time:
 
@@ -39,6 +40,28 @@ The installers aren't code-signed yet, so your system may warn you the first tim
 Some Instagram posts can only be seen when signed in; those can't be downloaded yet.
 
 Please only download videos you have the right to, and respect each site's terms.
+
+## Android Edition
+
+The `android/` folder is a native Android app with the same features: link detection, background video info,
+MP4/MKV/MP3/M4A, H.264 conversion (hardware encoder first, then CPU), playlists into subfolders, auto-updating
+yt-dlp, light and dark mode. It runs yt-dlp, Python and ffmpeg through
+[youtubedl-android](https://github.com/JunkFood02/youtubedl-android).
+
+- **Share** a video from the YouTube, TikTok or Instagram app (or the browser) to Clip Downloader, or copy the link and open the app.
+- Files go to `Download/Clip Downloader`, or any folder you pick with **Change…**.
+- Downloads keep running in the background, with progress in a notification.
+- Installing an APK from GitHub needs "Install unknown apps" allowed for your browser or file manager.
+
+Build it with JDK 17+ and the Android SDK (`android/local.properties` with `sdk.dir=...`):
+
+```sh
+cd android
+./gradlew testDebugUnitTest assembleRelease   # APKs in app/build/outputs/apk/release
+```
+
+Release builds are signed with the key named by the `CLIP_KEYSTORE` and `CLIP_KEYSTORE_PASSWORD` environment variables
+(the debug key otherwise). Every update must be signed with the same key, so keep it safe.
 
 ## Building from source
 
@@ -72,6 +95,7 @@ GitHub Actions builds the Windows, macOS and Linux installers and publishes them
 | `src-tauri/src/` | The Rust side: link detection, yt-dlp/ffmpeg runs, H.264 conversion, updates |
 | `scripts/fetch-deps.mjs` | Downloads the bundled tools for each platform |
 | `.github/workflows/release.yml` | Builds and publishes the installers |
+| `android/` | The Android Edition (Kotlin) |
 | `legacy/windows-winforms/` | The original Windows-only version (YT Downloader 1.x) |
 
 ## License

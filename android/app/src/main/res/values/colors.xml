@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Same palette as the desktop app; values-night holds the dark one. -->
+<resources>
+    <color name="bg">#f4f5f7</color>
+    <color name="surface">#ffffff</color>
+    <color name="surface2">#eef0f3</color>
+    <color name="border">#dfe2e7</color>
+    <color name="text">#16181d</color>
+    <color name="muted">#646b78</color>
+    <color name="accent">#e5323e</color>
+    <color name="success">#138a3e</color>
+    <color name="error">#c62828</color>
+    <color name="yt">#ff0033</color>
+    <color name="tt">#111111</color>
+    <color name="ig">#d62976</color>
+</resources>

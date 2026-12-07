@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#121316</color>
+    <color name="surface">#1c1e23</color>
+    <color name="surface2">#26292f</color>
+    <color name="border">#33373f</color>
+    <color name="text">#eceef2</color>
+    <color name="muted">#9aa1ad</color>
+    <color name="accent">#ff4b55</color>
+    <color name="success">#4cc27a</color>
+    <color name="error">#ff6b6b</color>
+    <color name="yt">#ff0033</color>
+    <color name="tt">#f2f2f2</color>
+    <color name="ig">#f06ca5</color>
+</resources>
