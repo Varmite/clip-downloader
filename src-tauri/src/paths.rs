@@ -9,6 +9,7 @@ pub struct Paths {
     pub config: PathBuf,
     pub temp: PathBuf,
     pub downloads: PathBuf,
+    pub has_deno: bool,
 }
 
 static PATHS: OnceLock<Paths> = OnceLock::new();
@@ -41,6 +42,10 @@ impl Paths {
 
     pub fn deno(&self) -> PathBuf {
         self.bin.join(exe("deno"))
+    }
+
+    pub fn cache(&self) -> PathBuf {
+        self.data.join("yt-dlp-cache")
     }
 
     pub fn engine_root(&self) -> PathBuf {

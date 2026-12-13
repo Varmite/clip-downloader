@@ -72,6 +72,7 @@ jobs:
             | **Ubuntu / Debian** | `Clip.Downloader_*_amd64.deb` |
             | **Fedora / openSUSE** | `Clip.Downloader-*.x86_64.rpm` |
             | **Any Linux** | `Clip.Downloader_*_amd64.AppImage` |
+            | **Android 10+** | `Clip-Downloader-*-android-arm64-v8a.apk` (most phones), `…-armeabi-v7a.apk` (older 32-bit), `…-x86_64.apk` (emulators, Chromebooks) |
 
             The installers aren't code-signed yet:
             - **Windows:** if SmartScreen appears, click **More info → Run anyway**.

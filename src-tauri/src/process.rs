@@ -175,8 +175,14 @@ fn read_lines(r: impl Read, f: LineFn) {
 /// yt-dlp arguments every run shares.
 pub fn ytdlp_args(skip_hls: bool) -> Vec<String> {
     let p = crate::paths::get();
-    let mut a: Vec<String> = vec!["--ignore-config".into(), "--ffmpeg-location".into(), p.bin.display().to_string()];
-    if p.deno().exists() {
+    let mut a: Vec<String> = vec![
+        "--ignore-config".into(),
+        "--cache-dir".into(),
+        p.cache().display().to_string(),
+        "--ffmpeg-location".into(),
+        p.bin.display().to_string(),
+    ];
+    if p.has_deno {
         a.push("--js-runtimes".into());
         a.push(format!("deno:{}", p.deno().display()));
     }

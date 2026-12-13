@@ -5,6 +5,9 @@ import android.os.SystemClock
 import com.yausername.youtubedl_android.YoutubeDL
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -67,21 +70,50 @@ class Info(val url: String) {
 }
 
 /** Fetches video info in the background as soon as a link is pasted, so Download can start right away. */
-class Prefetch(val url: String, onDone: (Info) -> Unit) {
+class Prefetch(val url: String, site: String?, onUpdate: (Info) -> Unit) {
     val started = SystemClock.elapsedRealtime()
     private val id = "info-" + Engine.stamp()
     @Volatile private var canceled = false
     @Volatile private var result: Info? = null
     private val done = CountDownLatch(1)
+    val isReady get() = done.count == 0L
 
     init {
+        // YouTube and TikTok answer oEmbed in ~100 ms, showing title/channel/thumbnail while Python/yt-dlp extracts formats.
+        if (site == Links.YOUTUBE || site == Links.TIKTOK) {
+            thread {
+                val fast = fetchOembed(site)
+                if (fast != null && !canceled && result == null) onUpdate(fast)
+            }
+        }
         thread {
             val info = fetch()
             result = info
             done.countDown()
-            if (!canceled) onDone(info)
+            if (!canceled) onUpdate(info)
         }
     }
+
+    private fun fetchOembed(site: String?): Info? = runCatching {
+        val enc = URLEncoder.encode(url, "UTF-8")
+        val endpoint = when (site) {
+            Links.YOUTUBE -> "https://www.youtube.com/oembed?url=$enc&format=json"
+            Links.TIKTOK -> "https://www.tiktok.com/oembed?url=$enc"
+            else -> return null
+        }
+        val c = URL(endpoint).openConnection() as HttpURLConnection
+        c.connectTimeout = 3_000
+        c.readTimeout = 3_000
+        c.setRequestProperty("User-Agent", "ClipDownloader")
+        val body = c.inputStream.bufferedReader().use { it.readText() }
+        val d = JSONObject(body)
+        val t = d.text("title") ?: return null
+        Info(url).apply {
+            title = t
+            channel = d.text("author_name")
+            thumbnail = d.text("thumbnail_url")
+        }
+    }.getOrNull()
 
     private fun fetch(): Info {
         val info = Info(url)
@@ -89,7 +121,8 @@ class Prefetch(val url: String, onDone: (Info) -> Unit) {
             if (canceled) break
             try {
                 Engine.ready()
-                val out = YoutubeDL.execute(Engine.request(url, attempt == 0).addOption("-J").addOption("--no-playlist"), id).out
+                val req = Engine.request(url, attempt == 0).addOption("--no-warnings").addOption("-J").addOption("--no-playlist")
+                val out = YoutubeDL.execute(req, id).out
                 info.fill(out)
                 info.json = File(Engine.work, "info-${Engine.stamp()}.json").takeIf { runCatching { it.writeText(out) }.isSuccess }
                 info.error = null
@@ -162,10 +195,10 @@ class DownloadJob(private val o: Options, private val report: (String, Int) -> U
             val (downloaded, partial) = download(pf, tmp)
             val uris = mutableListOf<Uri>()
             val names = mutableListOf<String>()
-            downloaded.forEachIndexed { i, file ->
+            downloaded.forEachIndexed { i, item ->
                 check()
                 prefix = if (downloaded.size > 1) "(${i + 1}/${downloaded.size}) " else ""
-                val path = if (isVideo) ensureH264(file) else file
+                val path = if (isVideo) ensureH264(item.file, item.info) else item.file
                 report("${prefix}Saving…", -1)
                 val rel = path.relativeTo(tmp).invariantSeparatorsPath
                 uris += try {
@@ -182,7 +215,7 @@ class DownloadJob(private val o: Options, private val report: (String, Int) -> U
         }
     }
 
-    private fun download(pf: Prefetch?, tmp: File): Pair<List<File>, Boolean> {
+    private fun download(pf: Prefetch?, tmp: File): Pair<List<DownloadedFile>, Boolean> {
         var infoJson: File? = null
         if (pf != null) {
             report("Getting video info…", -1)
@@ -198,8 +231,11 @@ class DownloadJob(private val o: Options, private val report: (String, Int) -> U
             check()
             val resultFile = File(Engine.work, "result-${Engine.stamp()}.txt")
             val ok = runYtdlp(mode, infoJson, tmp, resultFile)
+            val seen = HashSet<File>()
             val files = runCatching { resultFile.readLines() }.getOrDefault(emptyList())
-                .filter { it.isNotEmpty() }.map(::File).filter { it.exists() }.distinct()
+                .filter { it.isNotEmpty() }
+                .map { parseResultLine(it, o.format == MKV) }
+                .filter { it.file.exists() && seen.add(it.file) }
             resultFile.delete()
             check()
             if (ok || files.isNotEmpty()) return files to !ok
@@ -222,21 +258,22 @@ class DownloadJob(private val o: Options, private val report: (String, Int) -> U
 
     private fun runYtdlp(mode: Int, infoJson: File?, tmp: File, resultFile: File): Boolean {
         lastError = null
-        val collection = Links.isCollection(o.url)
+        val analyzed = Links.analyze(o.url)
+        val collection = analyzed?.collection == true
         // TikTok captions run long and Instagram titles repeat ("Video by ..."), so those get a shortened title plus the post id.
         // Direct files have no title of their own, so their file name is used as is.
-        val name = if (Links.platform(o.url) in listOf(Links.YOUTUBE, Links.DIRECT)) "%(title)s.%(ext)s" else "%(title).80B [%(id)s].%(ext)s"
+        val name = if (analyzed?.site in listOf(Links.YOUTUBE, Links.DIRECT)) "%(title)s.%(ext)s" else "%(title).80B [%(id)s].%(ext)s"
         val reuse = mode == 0 && infoJson != null
         val a = mutableListOf(
             "--newline", "--no-mtime",
             "--windows-filenames", // names that every Android folder and SD card accepts
-            "-N", "4", "-P", tmp.path,
+            "-N", "8", "-P", tmp.path,
             "-o", if (collection) "%(playlist_title,playlist_id|Playlist)s/$name" else name,
             "--progress-template", PROGRESS_TEMPLATE,
-            "--print-to-file", "after_move:%(filepath)s", resultFile.path,
+            "--print-to-file", AFTER_MOVE_TEMPLATE, resultFile.path,
         )
         a += formatArgs()
-        if (reuse) a += listOf("--load-info-json", infoJson!!.path) else if (!collection) a += "--no-playlist"
+        if (reuse) a += listOf("--load-info-json", infoJson!!.path) else a += if (collection) "--lazy-playlist" else "--no-playlist"
         // Raw arguments keep their order; the library's option map can't hold an option with two values.
         val r = Engine.request(if (reuse) null else o.url, mode == 1).addCommands(a)
         log("> yt-dlp ${r.buildCommand().joinToString(" ")}")
@@ -312,7 +349,8 @@ class DownloadJob(private val o: Options, private val report: (String, Int) -> U
         return p.waitFor().also { process = null }
     }
 
-    private class MediaInfo(var video: String? = null, val audio: MutableList<String> = mutableListOf(), var duration: Double = 0.0, var height: Int = 0)
+    internal data class MediaInfo(var video: String? = null, val audio: MutableList<String> = mutableListOf(), var duration: Double = 0.0, var height: Int = 0)
+    internal class DownloadedFile(val file: File, val info: MediaInfo?)
 
     private fun probe(path: File): MediaInfo {
         val mi = MediaInfo()
@@ -332,9 +370,10 @@ class DownloadJob(private val o: Options, private val report: (String, Int) -> U
         return mi
     }
 
-    /** Makes sure the file is H.264 in the chosen container, converting it (hardware encoder first) only when needed. */
-    private fun ensureH264(path: File): File {
-        val mi = probe(path)
+    /** Makes sure the file is H.264 in the chosen container, converting it (hardware encoder first) only when needed.
+     *  Skips spawning ffprobe whenever yt-dlp already reported the stream codecs. */
+    private fun ensureH264(path: File, known: MediaInfo?): File {
+        val mi = known ?: probe(path)
         check()
         val video = mi.video ?: return path
         val ext = if (o.format == MKV) "mkv" else "mp4"
@@ -396,8 +435,49 @@ class DownloadJob(private val o: Options, private val report: (String, Int) -> U
     companion object {
         private const val PROGRESS_TEMPLATE = "download:PROG|%(info.vcodec)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|" +
             "%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s"
+        private const val AFTER_MOVE_TEMPLATE = "after_move:%(filepath)s\t%(vcodec)s\t%(acodec)s\t%(duration)s\t%(height)s"
         private val MP4_AUDIO = setOf("aac", "mp3", "ac3", "eac3", "alac")
         private val ITEM = Regex("item (\\d+) of (\\d+)")
         private fun num(s: String) = s.trim().toDoubleOrNull() ?: -1.0
+
+        private fun isUnknown(s: String) = s.isEmpty() || s.equals("NA", true) || s.equals("unknown", true)
+
+        internal fun parseResultLine(line: String, isMkv: Boolean): DownloadedFile {
+            // Split the 4 trailing metadata fields from the right so filepath stays untouched.
+            var end = line.length
+            val tail = arrayOfNulls<String>(4)
+            for (i in 3 downTo 0) {
+                val tab = line.lastIndexOf('\t', end - 1)
+                if (tab <= 0) return DownloadedFile(File(line), null)
+                tail[i] = line.substring(tab + 1, end)
+                end = tab
+            }
+            val file = File(line.substring(0, end))
+            val vraw = tail[0]!!.trim()
+            val araw = tail[1]!!.trim()
+            val draw = tail[2]!!
+            val hraw = tail[3]!!
+            if (isUnknown(vraw) || (!isMkv && isUnknown(araw))) return DownloadedFile(file, null)
+            val vl = vraw.lowercase()
+            val video = when {
+                vl == "none" -> null
+                vl.startsWith("avc1") || vl.startsWith("avc3") || vl == "h264" -> "h264"
+                else -> vl
+            }
+            val al = araw.lowercase()
+            val audio = when {
+                al == "none" || isUnknown(araw) -> mutableListOf()
+                al.startsWith("mp4a") || al.startsWith("aac") -> mutableListOf("aac")
+                al.startsWith("mp3") -> mutableListOf("mp3")
+                al.startsWith("ec-3") || al.startsWith("eac3") -> mutableListOf("eac3")
+                al.startsWith("ac-3") || al.startsWith("ac3") -> mutableListOf("ac3")
+                al.startsWith("alac") -> mutableListOf("alac")
+                else -> mutableListOf(al)
+            }
+            val duration = num(draw).coerceAtLeast(0.0)
+            val height = hraw.trim().toIntOrNull() ?: 0
+            if (video != null && video != "h264" && (duration <= 0.0 || height <= 0)) return DownloadedFile(file, null)
+            return DownloadedFile(file, MediaInfo(video, audio, duration, height))
+        }
     }
 }

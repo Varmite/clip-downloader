@@ -25,13 +25,6 @@ const EMPTY_META = 'Video details show up here automatically.';
 
 const state = { busy: false, format: 0, folder: '', currentUrl: null, collection: false, lastClipboard: null, lastFile: null };
 
-// ---- Theme: CSS follows the OS via prefers-color-scheme; Tauri's theme events keep it right where the webview lags.
-function applyTheme(theme) {
-  if (theme === 'dark' || theme === 'light') document.documentElement.dataset.theme = theme;
-}
-appWindow.theme().then(applyTheme).catch(() => {});
-appWindow.onThemeChanged(({ payload }) => applyTheme(payload)).catch(() => {});
-
 // ---- Helpers
 function formatTime(seconds) {
   const t = Math.round(seconds);
@@ -116,9 +109,8 @@ function setBusy(busy) {
 let debounce = null;
 let lastLength = 0;
 
-async function onUrlChanged() {
-  const info = await invoke('inspect', { text: ui.url.value });
-  if (info.same) return;
+function applyLinkInfo(info) {
+  if (!info || info.same) return;
   state.currentUrl = info.url;
   state.collection = info.collection;
   setSite(info.site);
@@ -133,21 +125,8 @@ async function onUrlChanged() {
   showInfo(`Loading ${info.site || 'video'} info…`, unsupported, { loading: true });
 }
 
-ui.url.addEventListener('input', () => {
-  const len = ui.url.value.length;
-  const pasted = Math.abs(len - lastLength) > 5;
-  lastLength = len;
-  clearTimeout(debounce);
-  if (pasted) onUrlChanged();
-  else debounce = setTimeout(onUrlChanged, 400);
-});
-
-ui.url.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') ui.download.click();
-});
-
-listen('prefetch', ({ payload: p }) => {
-  if (p.url !== state.currentUrl) return;
+function applyPrefetch(p) {
+  if (!p || p.url !== state.currentUrl) return;
   if (p.title) {
     const meta = [];
     if (p.channel) meta.push(p.channel);
@@ -158,12 +137,32 @@ listen('prefetch', ({ payload: p }) => {
   } else {
     showInfo("Couldn't load video info", p.friendlyError || 'Something went wrong.', { error: true });
   }
+}
+
+async function onUrlChanged() {
+  debounce = null;
+  applyLinkInfo(await invoke('inspect', { text: ui.url.value }));
+}
+
+ui.url.addEventListener('input', () => {
+  const len = ui.url.value.length;
+  const pasted = Math.abs(len - lastLength) > 5;
+  lastLength = len;
+  clearTimeout(debounce);
+  debounce = null;
+  if (pasted) onUrlChanged();
+  else debounce = setTimeout(onUrlChanged, 400);
+});
+
+ui.url.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') ui.download.click();
 });
 
 async function setUrl(text) {
   ui.url.value = text.trim();
   lastLength = ui.url.value.length;
   clearTimeout(debounce);
+  debounce = null;
   await onUrlChanged();
   ui.download.focus();
 }
@@ -177,7 +176,7 @@ ui.paste.addEventListener('click', async () => {
   }
 });
 
-// Picks up a supported link from the clipboard when the window opens or gets focus.
+// Picks up a supported link from the clipboard when the window gets focus (single IPC).
 async function checkClipboard() {
   if (state.busy) return;
   let text;
@@ -188,7 +187,15 @@ async function checkClipboard() {
   }
   if (!text || text === state.lastClipboard || text.length > 500 || text === ui.url.value.trim()) return;
   state.lastClipboard = text;
-  if (await invoke('detect', { text })) await setUrl(text);
+  const info = await invoke('inspect', { text, auto: true });
+  if (info) {
+    ui.url.value = text;
+    lastLength = text.length;
+    clearTimeout(debounce);
+    debounce = null;
+    applyLinkInfo(info);
+    ui.download.focus();
+  }
 }
 window.addEventListener('focus', checkClipboard);
 
@@ -239,8 +246,10 @@ ui.logLink.addEventListener('click', () => invoke('open_log').catch(() => {}));
 ui.download.addEventListener('click', () => (state.busy ? cancelDownload() : startDownload()));
 
 async function startDownload() {
-  clearTimeout(debounce);
-  await onUrlChanged();
+  if (debounce || (ui.url.value.trim() && !state.currentUrl)) {
+    clearTimeout(debounce);
+    await onUrlChanged();
+  }
   const url = state.currentUrl;
   if (!url) {
     setStatus('Paste a YouTube, TikTok or Instagram link first.', 'error');
@@ -274,6 +283,47 @@ function cancelDownload() {
   setStatus('Canceling…');
 }
 
+// ---- Start: populate synchronously from Rust's injected __INIT__ and show the window before queueing listener IPCs.
+function boot(s) {
+  setFolder(s.folder);
+  ui.quality.value = String(s.quality);
+  setFormat(s.format);
+  ui.engine.textContent = s.engineVersion ? `yt-dlp ${s.engineVersion}` : '';
+  if (s.clip) {
+    ui.url.value = s.clip.text;
+    lastLength = s.clip.text.length;
+    state.lastClipboard = s.clip.text;
+    applyLinkInfo(s.clip.info);
+  } else {
+    showInfo(EMPTY_TITLE, EMPTY_META);
+  }
+  if (!window.__INIT__ || !navigator.userAgent.includes('Windows')) appWindow.show();
+  (s.clip ? ui.download : ui.url).focus();
+}
+
+const initial = window.__INIT__;
+if (initial) {
+  boot(initial);
+} else {
+  invoke('init_state').then((s) => {
+    boot(s);
+    checkClipboard();
+  });
+}
+
+// ---- Events & Theme (registered after first paint & window show so they never delay window appearance)
+function applyTheme(theme) {
+  if (theme === 'dark' || theme === 'light') document.documentElement.dataset.theme = theme;
+}
+appWindow.theme().then(applyTheme).catch(() => {});
+appWindow.onThemeChanged(({ payload }) => applyTheme(payload)).catch(() => {});
+
+listen('prefetch', ({ payload }) => applyPrefetch(payload)).then(() => {
+  if (initial && initial.clip && !initial.clip.info.collection) {
+    invoke('current_prefetch').then((p) => { if (p) applyPrefetch(p); }).catch(() => {});
+  }
+});
+
 listen('progress', ({ payload }) => {
   if (!state.busy) return;
   setStatus(payload.text);
@@ -305,17 +355,3 @@ listen('confirm-close', async () => {
   const quit = await dialog.ask('A download is still running. Stop it and quit?', { title: 'Clip Downloader', kind: 'warning' });
   if (quit) invoke('quit_app');
 });
-
-// ---- Start
-(async () => {
-  const s = await invoke('init_state');
-  setFolder(s.folder);
-  ui.quality.value = String(s.quality);
-  setFormat(s.format);
-  ui.engine.textContent = s.engineVersion ? `yt-dlp ${s.engineVersion}` : '';
-  showInfo(EMPTY_TITLE, EMPTY_META);
-  // The window starts hidden so the webview's blank white frame is never seen; show it now that the page is drawn.
-  appWindow.show();
-  ui.url.focus();
-  checkClipboard();
-})();

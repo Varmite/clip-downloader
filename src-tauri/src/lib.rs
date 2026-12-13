@@ -18,7 +18,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_clipboard_manager::ClipboardExt;
 
 static PREFETCH: Mutex<Option<Arc<Prefetch>>> = Mutex::new(None);
 static JOB: Mutex<Option<Arc<DownloadJob>>> = Mutex::new(None);
@@ -43,16 +44,23 @@ pub(crate) fn format_time(seconds: f64) -> String {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct ClipInit {
+    text: String,
+    info: LinkInfo,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct InitInfo {
     folder: String,
     format: usize,
     quality: usize,
     engine_version: String,
     app_version: String,
+    clip: Option<ClipInit>,
 }
 
-#[tauri::command]
-fn init_state(app: AppHandle) -> InitInfo {
+fn build_init_info(app: &AppHandle, clip: Option<ClipInit>) -> InitInfo {
     let s = settings::get();
     let folder = if s.folder.trim().is_empty() { paths::get().downloads.display().to_string() } else { s.folder };
     InitInfo {
@@ -61,7 +69,18 @@ fn init_state(app: AppHandle) -> InitInfo {
         quality: s.quality,
         engine_version: engine::version(),
         app_version: app.package_info().version.to_string(),
+        clip,
     }
+}
+
+#[tauri::command]
+fn init_state(app: AppHandle) -> InitInfo {
+    build_init_info(&app, None)
+}
+
+#[tauri::command]
+fn current_prefetch() -> Option<prefetch::Info> {
+    PREFETCH.lock().unwrap().as_ref().and_then(|p| p.peek())
 }
 
 #[derive(Serialize)]
@@ -75,36 +94,36 @@ struct LinkInfo {
     same: bool,
 }
 
-/// Recognizes a pasted link and starts fetching its details in the background.
-#[tauri::command]
-fn inspect(app: AppHandle, text: String) -> LinkInfo {
-    let url = links::normalize(&text);
-    let info = |same: bool| LinkInfo {
-        site: url.as_deref().and_then(links::platform),
-        collection: url.as_deref().is_some_and(links::is_collection),
-        video_id: url.as_deref().and_then(links::video_id),
-        url: url.clone(),
-        same,
+fn inspect_inner(app: &AppHandle, text: &str, auto: bool) -> Option<LinkInfo> {
+    let analyzed = links::analyze(text);
+    if auto && analyzed.as_ref().and_then(|a| a.site).is_none() {
+        return None;
+    }
+    let (url, site, collection, video_id) = match analyzed {
+        Some(a) => (Some(a.url), a.site, a.collection, a.video_id),
+        None => (None, None, false, None),
     };
     let mut current = PREFETCH.lock().unwrap();
     if url.is_some() && current.as_ref().is_some_and(|p| Some(&p.url) == url.as_ref()) {
-        return info(true);
+        return Some(LinkInfo { url, site, collection, video_id, same: true });
     }
     if let Some(p) = current.take() {
         p.cancel();
     }
-    if let Some(u) = url.as_ref().filter(|u| !links::is_collection(u)) {
-        *current = Some(Prefetch::start(u.clone(), move |info| {
-            let _ = app.emit("prefetch", info);
+    if let Some(u) = url.as_ref().filter(|_| !collection) {
+        let emitter = app.clone();
+        *current = Some(Prefetch::start(u.clone(), site, move |info| {
+            let _ = emitter.emit("prefetch", info);
         }));
     }
-    info(false)
+    Some(LinkInfo { url, site, collection, video_id, same: false })
 }
 
-/// Which supported site a piece of text links to, without looking anything up.
+/// Recognizes a pasted link and starts fetching its details in the background.
+/// When `auto` is true (clipboard focus check), unsupported clipboard text is ignored without touching current state.
 #[tauri::command]
-fn detect(text: String) -> Option<&'static str> {
-    links::normalize(&text).as_deref().and_then(links::platform)
+fn inspect(app: AppHandle, text: String, auto: Option<bool>) -> Option<LinkInfo> {
+    inspect_inner(&app, &text, auto.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -148,7 +167,21 @@ fn start_download(app: AppHandle, options: Options) -> Result<(), String> {
     save_settings(folder.clone(), options.format, options.quality);
     let options = Options { folder, ..options };
 
-    let pf = PREFETCH.lock().unwrap().as_ref().filter(|p| p.url == options.url).cloned();
+    let pf = {
+        let mut guard = PREFETCH.lock().unwrap();
+        match guard.as_ref().filter(|p| p.url == options.url) {
+            // If prefetch just started (<250 ms ago), cancel it so Download runs a single yt-dlp pass instead of two.
+            Some(p) if !p.is_ready() && p.started.elapsed() < Duration::from_millis(250) => {
+                if let Some(old) = guard.take() {
+                    old.cancel();
+                }
+                None
+            }
+            Some(p) => Some(p.clone()),
+            None => None,
+        }
+    };
+
     // Called for every progress line; refresh the UI at most ~15 times a second.
     let last = Mutex::new(Instant::now() - Duration::from_secs(1));
     let emitter = app.clone();
@@ -224,6 +257,34 @@ fn quit_app(app: AppHandle) {
     app.exit(0);
 }
 
+fn system_bg_color() -> Option<tauri::window::Color> {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0".encode_utf16().collect();
+        let value: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+        let mut light: u32 = 1;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let ok = RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut light as *mut u32 as *mut core::ffi::c_void,
+            &mut size,
+        );
+        let c = if ok == 0 && light == 0 {
+            tauri::window::Color(0x12, 0x13, 0x16, 0xff)
+        } else {
+            tauri::window::Color(0xf4, 0xf5, 0xf7, 0xff)
+        };
+        return Some(c);
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 fn shutdown() {
     cancel_download();
     if let Some(p) = PREFETCH.lock().unwrap().take() {
@@ -247,15 +308,38 @@ pub fn run() {
         .setup(move |app| {
             let path = app.path();
             let home = path.home_dir().unwrap_or_default();
+            let bin = dunce::simplified(&path.resource_dir()?).join("bin");
+            let has_deno = bin.join(paths::exe("deno")).exists();
             paths::init(paths::Paths {
-                bin: dunce::simplified(&path.resource_dir()?).join("bin"),
+                bin,
                 data: path.app_local_data_dir()?,
                 config: path.app_config_dir()?,
                 temp: std::env::temp_dir().join("ClipDownloader"),
                 downloads: path.download_dir().unwrap_or_else(|_| home.join("Downloads")),
+                has_deno,
             });
             settings::load();
             engine::resolve();
+
+            // Start prefetching a supported clipboard link immediately in parallel with WebView startup.
+            let clip = app
+                .clipboard()
+                .read_text()
+                .ok()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty() && t.len() <= 500)
+                .and_then(|text| inspect_inner(app.handle(), &text, true).map(|info| ClipInit { text, info }));
+
+            let init_json = serde_json::to_string(&build_init_info(app.handle(), clip))?.replace("</", "<\\/");
+            let win_cfg = &app.config().app.windows[0];
+            let mut builder = WebviewWindowBuilder::from_config(app.handle(), win_cfg)?
+                .initialization_script(&format!("window.__INIT__ = {init_json};"));
+            if let Some(bg) = system_bg_color() {
+                // Exact OS light/dark --bg color prevents any white flash while showing the native window immediately.
+                builder = builder.background_color(bg).visible(true);
+            }
+            builder.build()?;
+
             // The page shows the window once it has drawn; this is a fallback in case its script fails.
             let handle = app.handle().clone();
             std::thread::spawn(move || {
@@ -266,11 +350,22 @@ pub fn run() {
                     }
                 }
             });
+
+            // Defer disk/network housekeeping and background warmup until startup and initial user actions settle.
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                // Cleanup runs before updating, so it never touches a build that's in use.
+                std::thread::sleep(Duration::from_secs(3));
                 cleanup::run(&settings::get().folder, started);
-                if updater::is_due() && updater::check_and_update() {
+                if JOB.lock().unwrap().is_none() && PREFETCH.lock().unwrap().is_none() {
+                    let exe = engine::exe_path();
+                    if exe.exists() {
+                        let _ = process::run(&exe, &["--version".into()], None, &|_| {}, &|_| {});
+                    }
+                    if settings::get().encoder.is_none() {
+                        let _ = encoders::detect();
+                    }
+                }
+                if updater::is_due() && JOB.lock().unwrap().is_none() && updater::check_and_update() {
                     let _ = handle.emit("engine", engine::version());
                 }
             });
@@ -286,8 +381,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             init_state,
+            current_prefetch,
             inspect,
-            detect,
             save_settings,
             start_download,
             cancel_download,

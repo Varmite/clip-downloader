@@ -21,6 +21,7 @@ pub const Q_360: usize = 4;
 
 const PROGRESS_TEMPLATE: &str = "download:PROG|%(info.vcodec)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|\
 %(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s";
+const AFTER_MOVE_TEMPLATE: &str = "after_move:%(filepath)s\t%(vcodec)s\t%(acodec)s\t%(duration)s\t%(height)s";
 const MP4_AUDIO: &[&str] = &["aac", "mp3", "ac3", "eac3", "alac"];
 static ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"item (\d+) of (\d+)").unwrap());
 
@@ -54,6 +55,11 @@ pub struct Outcome {
 }
 
 pub type Report = Box<dyn Fn(&str, i32) + Send + Sync>;
+
+struct DownloadedFile {
+    path: PathBuf,
+    info: Option<MediaInfo>,
+}
 
 pub struct DownloadJob {
     o: Options,
@@ -140,11 +146,11 @@ impl DownloadJob {
         let result = (|| {
             let (downloaded, partial) = self.download(pf, &tmp)?;
             let mut files = Vec::new();
-            for (i, file) in downloaded.iter().enumerate() {
+            for (i, item) in downloaded.iter().enumerate() {
                 self.check()?;
                 *self.prefix.lock().unwrap() =
                     if downloaded.len() > 1 { format!("({}/{}) ", i + 1, downloaded.len()) } else { String::new() };
-                let path = if self.is_video() { self.ensure_h264(file)? } else { file.clone() };
+                let path = if self.is_video() { self.ensure_h264(&item.path, item.info.as_ref())? } else { item.path.clone() };
                 files.push(self.move_to_folder(&path, &tmp)?);
             }
             Ok(Outcome { files, partial })
@@ -167,7 +173,7 @@ impl DownloadJob {
         Ok(dir)
     }
 
-    fn download(&self, pf: Option<Arc<Prefetch>>, tmp: &Path) -> Result<(Vec<PathBuf>, bool), Failure> {
+    fn download(&self, pf: Option<Arc<Prefetch>>, tmp: &Path) -> Result<(Vec<DownloadedFile>, bool), Failure> {
         let mut info_json = None;
         if let Some(pf) = pf {
             self.report("Getting video info…", -1);
@@ -187,10 +193,16 @@ impl DownloadJob {
             self.check()?;
             let result_file = paths::get().temp.join(format!("result-{}.txt", crate::stamp()));
             let code = self.run_ytdlp(mode, info_json.as_deref(), tmp, &result_file);
-            let mut files: Vec<PathBuf> = fs::read_to_string(&result_file)
-                .map(|t| t.lines().filter(|l| !l.is_empty()).map(PathBuf::from).filter(|p| p.exists()).collect())
+            let files: Vec<DownloadedFile> = fs::read_to_string(&result_file)
+                .map(|t| {
+                    let mut seen = std::collections::HashSet::new();
+                    t.lines()
+                        .filter(|l| !l.is_empty())
+                        .map(|l| parse_result_line(l, self.o.format == MKV))
+                        .filter(|d| d.path.exists() && seen.insert(d.path.clone()))
+                        .collect()
+                })
                 .unwrap_or_default();
-            files.dedup();
             let _ = fs::remove_file(&result_file);
             let code = code?;
             self.check()?;
@@ -219,10 +231,12 @@ impl DownloadJob {
 
     fn run_ytdlp(&self, mode: u8, info_json: Option<&Path>, tmp: &Path, result_file: &Path) -> std::io::Result<i32> {
         *self.last_error.lock().unwrap() = None;
-        let collection = links::is_collection(&self.o.url);
+        let analyzed = links::analyze(&self.o.url);
+        let collection = analyzed.as_ref().is_some_and(|a| a.collection);
+        let site = analyzed.as_ref().and_then(|a| a.site);
         // TikTok captions run long and Instagram titles repeat ("Video by ..."), so those get a shortened title plus the post id.
         // Direct files have no title of their own, so their file name is used as is.
-        let name = if matches!(links::platform(&self.o.url), Some(links::YOUTUBE | links::DIRECT)) { "%(title)s.%(ext)s" } else { "%(title).80B [%(id)s].%(ext)s" };
+        let name = if matches!(site, Some(links::YOUTUBE | links::DIRECT)) { "%(title)s.%(ext)s" } else { "%(title).80B [%(id)s].%(ext)s" };
         let mut a = process::ytdlp_args(mode == 1);
         let output = if collection { format!("%(playlist_title,playlist_id|Playlist)s/{name}") } else { name.to_string() };
         a.extend(
@@ -230,7 +244,7 @@ impl DownloadJob {
                 "--newline",
                 "--no-mtime",
                 "-N",
-                "4",
+                "8",
                 "-P",
                 &tmp.display().to_string(),
                 "-o",
@@ -238,7 +252,7 @@ impl DownloadJob {
                 "--progress-template",
                 PROGRESS_TEMPLATE,
                 "--print-to-file",
-                "after_move:%(filepath)s",
+                AFTER_MOVE_TEMPLATE,
                 &result_file.display().to_string(),
             ]
             .map(String::from),
@@ -247,7 +261,9 @@ impl DownloadJob {
         match info_json {
             Some(json) if mode == 0 => a.extend(["--load-info-json".into(), json.display().to_string()]),
             _ => {
-                if !collection {
+                if collection {
+                    a.push("--lazy-playlist".into());
+                } else {
                     a.push("--no-playlist".into());
                 }
                 a.extend(["--".into(), self.o.url.clone()]);
@@ -386,8 +402,12 @@ impl DownloadJob {
     }
 
     /// Makes sure the file is H.264 in the chosen container, converting it (GPU first) only when needed.
-    fn ensure_h264(&self, path: &Path) -> Result<PathBuf, Failure> {
-        let mi = self.probe(path);
+    /// Skips spawning ffprobe whenever yt-dlp already reported the stream codecs.
+    fn ensure_h264(&self, path: &Path, known: Option<&MediaInfo>) -> Result<PathBuf, Failure> {
+        let mi = match known {
+            Some(k) => k.clone(),
+            None => self.probe(path),
+        };
         self.check()?;
         let Some(video) = mi.video.as_deref() else { return Ok(path.to_path_buf()) };
         let ext = if self.o.format == MKV { "mkv" } else { "mp4" };
@@ -412,11 +432,11 @@ impl DownloadJob {
         } else {
             self.report(&format!("{}Checking for a GPU encoder…", self.prefix()), -1);
             let enc = encoders::detect();
-            if enc == "h264_nvenc" {
-                let input = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"].map(String::from).to_vec();
-                attempts.push((input, encoders::args(&enc, true), enc.clone()));
-            }
             if enc != encoders::SOFTWARE {
+                let hw = encoders::hwaccel(&enc);
+                if !hw.is_empty() {
+                    attempts.push((hw, encoders::args(&enc, enc == "h264_nvenc"), enc.clone()));
+                }
                 attempts.push((vec![], encoders::args(&enc, false), enc.clone()));
             }
             attempts.push((vec![], encoders::args(encoders::SOFTWARE, false), encoders::SOFTWARE.into()));
@@ -498,11 +518,55 @@ impl DownloadJob {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Debug, PartialEq)]
 struct MediaInfo {
     video: Option<String>,
     audio: Vec<String>,
     duration: f64,
+}
+
+/// Parses `filepath\tvcodec\tacodec\tduration\theight` from the right so any path characters stay intact.
+/// Returns `info: None` when yt-dlp did not know the codecs (e.g. generic direct links), triggering an ffprobe check.
+fn parse_result_line(line: &str, is_mkv: bool) -> DownloadedFile {
+    let parts: Vec<&str> = line.rsplitn(5, '\t').collect();
+    if parts.len() < 5 {
+        return DownloadedFile { path: PathBuf::from(line), info: None };
+    }
+    let (path, vraw, araw, draw) = (PathBuf::from(parts[4]), parts[3].trim(), parts[2].trim(), parts[1]);
+    let unknown = |s: &str| s.is_empty() || s.eq_ignore_ascii_case("NA") || s.eq_ignore_ascii_case("unknown");
+    if unknown(vraw) || (!is_mkv && unknown(araw)) {
+        return DownloadedFile { path, info: None };
+    }
+    let vl = vraw.to_ascii_lowercase();
+    let video = if vl == "none" {
+        None
+    } else if vl.starts_with("avc1") || vl.starts_with("avc3") || vl == "h264" {
+        Some("h264".into())
+    } else {
+        Some(vl)
+    };
+    let al = araw.to_ascii_lowercase();
+    let audio = if al == "none" || unknown(araw) {
+        vec![]
+    } else if al.starts_with("mp4a") || al.starts_with("aac") {
+        vec!["aac".into()]
+    } else if al.starts_with("mp3") {
+        vec!["mp3".into()]
+    } else if al.starts_with("ec-3") || al.starts_with("eac3") {
+        vec!["eac3".into()]
+    } else if al.starts_with("ac-3") || al.starts_with("ac3") {
+        vec!["ac3".into()]
+    } else if al.starts_with("alac") {
+        vec!["alac".into()]
+    } else {
+        vec![al]
+    };
+    let duration = num(draw).max(0.0);
+    // If video needs transcoding and duration wasn't reported, fall back to ffprobe so conversion progress works.
+    if video.as_deref().is_some_and(|v| v != "h264") && duration <= 0.0 {
+        return DownloadedFile { path, info: None };
+    }
+    DownloadedFile { path, info: Some(MediaInfo { video, audio, duration }) }
 }
 
 fn num(s: &str) -> f64 {
@@ -533,4 +597,28 @@ fn same_volume(a: &Path, b: &Path) -> bool {
 fn same_volume(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     matches!((fs::metadata(a), fs::metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_after_move_metadata() {
+        let d = parse_result_line("C:\\tmp\\Mock Video.mp4\tavc1.640028\tmp4a.40.2\t12.5\t1080", false);
+        assert_eq!(d.path, PathBuf::from("C:\\tmp\\Mock Video.mp4"));
+        assert_eq!(
+            d.info,
+            Some(MediaInfo { video: Some("h264".into()), audio: vec!["aac".into()], duration: 12.5 })
+        );
+
+        let generic = parse_result_line("/tmp/clip.mp4\tNA\tNA\tNA\tNA", false);
+        assert!(generic.info.is_none());
+
+        let vp9 = parse_result_line("/tmp/4k.webm\tvp9\topus\t60.0\t2160", false);
+        assert_eq!(
+            vp9.info,
+            Some(MediaInfo { video: Some("vp9".into()), audio: vec!["opus".into()], duration: 60.0 })
+        );
+    }
 }

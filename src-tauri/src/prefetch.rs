@@ -1,13 +1,21 @@
 //! Fetches video info in the background as soon as a link is pasted, so Download can start right away.
 use crate::process::{self, Job};
-use crate::{engine, errors, paths};
+use crate::{engine, errors, links, paths};
 use serde::Serialize;
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
+
+static OEMBED_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::AgentBuilder::new()
+        .user_agent("ClipDownloader")
+        .timeout_connect(Duration::from_secs(3))
+        .timeout(Duration::from_secs(3))
+        .build()
+});
 
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,27 +42,45 @@ pub struct Prefetch {
     pub started: Instant,
     job: Job,
     canceled: AtomicBool,
+    preview: Mutex<Option<Info>>,
     result: Mutex<Option<Info>>,
     finished: Condvar,
 }
 
 impl Prefetch {
-    pub fn start(url: String, on_done: impl FnOnce(&Info) + Send + 'static) -> Arc<Prefetch> {
+    pub fn start(url: String, site: Option<&'static str>, on_update: impl Fn(&Info) + Send + Sync + 'static) -> Arc<Prefetch> {
         let p = Arc::new(Prefetch {
             url,
             started: Instant::now(),
             job: Job::new(),
             canceled: AtomicBool::new(false),
+            preview: Mutex::new(None),
             result: Mutex::new(None),
             finished: Condvar::new(),
         });
+        let cb: Arc<dyn Fn(&Info) + Send + Sync> = Arc::new(on_update);
+
+        // YouTube and TikTok answer oEmbed in ~100 ms, giving an instant title/channel/thumbnail while yt-dlp extracts formats.
+        if matches!(site, Some(links::YOUTUBE | links::TIKTOK)) {
+            let fast = p.clone();
+            let cb_fast = cb.clone();
+            std::thread::spawn(move || {
+                if let Some(info) = fast.fetch_oembed(site) {
+                    if !fast.is_canceled() && fast.result.lock().unwrap().is_none() {
+                        *fast.preview.lock().unwrap() = Some(info.clone());
+                        cb_fast(&info);
+                    }
+                }
+            });
+        }
+
         let worker = p.clone();
         std::thread::spawn(move || {
             let info = worker.fetch();
             *worker.result.lock().unwrap() = Some(info.clone());
             worker.finished.notify_all();
             if !worker.is_canceled() {
-                on_done(&info);
+                cb(&info);
             }
         });
         p
@@ -62,6 +88,34 @@ impl Prefetch {
 
     fn is_canceled(&self) -> bool {
         self.canceled.load(Ordering::SeqCst)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.result.lock().unwrap().is_some()
+    }
+
+    pub fn peek(&self) -> Option<Info> {
+        self.result.lock().unwrap().clone().or_else(|| self.preview.lock().unwrap().clone())
+    }
+
+    fn fetch_oembed(&self, site: Option<&'static str>) -> Option<Info> {
+        let encoded: String = url::form_urlencoded::byte_serialize(self.url.as_bytes()).collect();
+        let endpoint = match site {
+            Some(links::YOUTUBE) => format!("https://www.youtube.com/oembed?url={encoded}&format=json"),
+            Some(links::TIKTOK) => format!("https://www.tiktok.com/oembed?url={encoded}"),
+            _ => return None,
+        };
+        let body = OEMBED_AGENT.get(&endpoint).call().ok()?.into_string().ok()?;
+        let d: Value = serde_json::from_str(&body).ok()?;
+        let text = |key: &str| d.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
+        let title = text("title")?;
+        Some(Info {
+            url: self.url.clone(),
+            title: Some(title),
+            channel: text("author_name"),
+            thumbnail: text("thumbnail_url"),
+            ..Default::default()
+        })
     }
 
     fn fetch(&self) -> Info {
@@ -73,7 +127,7 @@ impl Prefetch {
             let json = Mutex::new(String::new());
             let last_error = Mutex::new(None::<String>);
             let mut args = process::ytdlp_args(attempt == 0);
-            args.extend(["-J".into(), "--no-playlist".into(), "--".into(), self.url.clone()]);
+            args.extend(["--no-warnings".into(), "-J".into(), "--no-playlist".into(), "--".into(), self.url.clone()]);
             let code = process::run(
                 &engine::exe_path(),
                 &args,

@@ -22,7 +22,7 @@ pub fn detect() -> String {
     }
     let found = settings::get().encoder.unwrap_or_else(|| {
         let works = |enc: &str| {
-            let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=320x240:d=0.1", "-frames:v", "2"]
+            let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=320x240:d=0.04", "-frames:v", "1"]
                 .map(String::from)
                 .to_vec();
             a.extend(args(enc, false));
@@ -42,11 +42,20 @@ pub fn forget() {
     settings::update(|s| s.encoder = None);
 }
 
+pub fn hwaccel(enc: &str) -> Vec<String> {
+    let a: &[&str] = match enc {
+        "h264_nvenc" => &["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
+        "h264_qsv" | "h264_amf" | "h264_videotoolbox" => &["-hwaccel", "auto"],
+        _ => &[],
+    };
+    a.iter().map(|s| s.to_string()).collect()
+}
+
 pub fn args(enc: &str, gpu_frames: bool) -> Vec<String> {
     let a: &[&str] = match enc {
-        "h264_nvenc" if gpu_frames => &["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "20", "-b:v", "0", "-profile:v", "high"],
+        "h264_nvenc" if gpu_frames => &["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", "20", "-b:v", "0", "-profile:v", "high"],
         "h264_nvenc" => &[
-            "-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "20", "-b:v", "0", "-profile:v", "high", "-pix_fmt", "yuv420p",
+            "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", "20", "-b:v", "0", "-profile:v", "high", "-pix_fmt", "yuv420p",
         ],
         "h264_qsv" => &["-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "20", "-profile:v", "high", "-pix_fmt", "nv12"],
         "h264_amf" => &[

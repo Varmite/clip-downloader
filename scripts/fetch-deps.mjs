@@ -14,17 +14,19 @@ const work = path.join(root, 'src-tauri', 'target', 'deps-download');
 // Tauri sets TAURI_ENV_TARGET_TRIPLE when it runs this script; otherwise use the machine we're on.
 const host = { win32: 'pc-windows-msvc', darwin: 'apple-darwin', linux: 'unknown-linux-gnu' }[process.platform];
 const arch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
-const triple = process.env.TAURI_ENV_TARGET_TRIPLE || `${arch}-${host}`;
+const hostTriple = `${arch}-${host}`;
+const triple = process.env.TAURI_ENV_TARGET_TRIPLE || hostTriple;
 
 const FFMPEG_BUILDS = 'https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest';
 const MAC_FFMPEG = 'https://ffmpeg.martin-riedl.de/redirect/latest/macos';
 const targets = {
-  // The shared Windows build is ~150 MB smaller than the static one (its DLLs sit next to the exes).
-  'x86_64-pc-windows-msvc': { ytdlp: 'yt-dlp.exe', ffmpeg: { archive: `${FFMPEG_BUILDS}/ffmpeg-master-latest-win64-gpl-shared.zip` } },
-  'aarch64-apple-darwin': { ytdlp: 'yt-dlp_macos', ffmpeg: { mac: `${MAC_FFMPEG}/arm64/release` } },
-  'x86_64-apple-darwin': { ytdlp: 'yt-dlp_macos', ffmpeg: { mac: `${MAC_FFMPEG}/amd64/release` } },
-  'x86_64-unknown-linux-gnu': { ytdlp: 'yt-dlp_linux', ffmpeg: { archive: `${FFMPEG_BUILDS}/ffmpeg-master-latest-linux64-gpl.tar.xz` } },
-  'aarch64-unknown-linux-gnu': { ytdlp: 'yt-dlp_linux_aarch64', ffmpeg: { archive: `${FFMPEG_BUILDS}/ffmpeg-master-latest-linuxarm64-gpl.tar.xz` } },
+  // Unpacked (--onedir) yt-dlp archives skip PyInstaller's ~1.5-2 s per-run temp extraction.
+  // The shared Windows FFmpeg build is ~150 MB smaller than the static one (its DLLs sit next to the exes).
+  'x86_64-pc-windows-msvc': { ytdlp: 'yt-dlp_win.zip', ffmpeg: { archive: `${FFMPEG_BUILDS}/ffmpeg-master-latest-win64-gpl-shared.zip` } },
+  'aarch64-apple-darwin': { ytdlp: 'yt-dlp_macos.zip', ffmpeg: { mac: `${MAC_FFMPEG}/arm64/release` } },
+  'x86_64-apple-darwin': { ytdlp: 'yt-dlp_macos.zip', ffmpeg: { mac: `${MAC_FFMPEG}/amd64/release` } },
+  'x86_64-unknown-linux-gnu': { ytdlp: 'yt-dlp_linux.zip', ffmpeg: { archive: `${FFMPEG_BUILDS}/ffmpeg-master-latest-linux64-gpl.tar.xz` } },
+  'aarch64-unknown-linux-gnu': { ytdlp: 'yt-dlp_linux_aarch64.zip', ffmpeg: { archive: `${FFMPEG_BUILDS}/ffmpeg-master-latest-linuxarm64-gpl.tar.xz` } },
 };
 const target = targets[triple];
 if (!target) {
@@ -35,8 +37,10 @@ if (!target) {
 const windows = triple.includes('windows');
 const exe = (name) => (windows ? `${name}.exe` : name);
 const stampFile = path.join(root, 'src-tauri', 'target', 'deps-target.txt');
-const wanted = ['yt-dlp', 'ffmpeg', 'ffprobe', 'deno'].map((n) => path.join(out, exe(n)));
-const ready = fs.existsSync(stampFile) && fs.readFileSync(stampFile, 'utf8') === triple && wanted.every((f) => fs.existsSync(f));
+const stampValue = `${triple}-onedir`;
+const ytBin = path.join(out, 'yt-dlp', exe('yt-dlp'));
+const wanted = [ytBin, ...['ffmpeg', 'ffprobe', 'deno'].map((n) => path.join(out, exe(n)))];
+const ready = fs.existsSync(stampFile) && fs.readFileSync(stampFile, 'utf8').replace(/^\uFEFF/, '').trim() === stampValue && wanted.every((f) => fs.existsSync(f));
 if (ready && !process.argv.includes('--force')) {
   console.log(`fetch-deps: tools for ${triple} are already in place.`);
   process.exit(0);
@@ -91,19 +95,30 @@ function place(from, name) {
   fs.chmodSync(dest, 0o755);
 }
 
-// yt-dlp: latest release, checked against its published SHA-256 sums.
+// yt-dlp: latest unpacked (--onedir) release, checked against its published SHA-256 sums.
 const latest = await fetch('https://github.com/yt-dlp/yt-dlp/releases/latest', { redirect: 'manual' });
 const tag = (latest.headers.get('location') || '').split('/tag/')[1];
 if (!tag) throw new Error('Could not find the latest yt-dlp release');
 const ytBase = `https://github.com/yt-dlp/yt-dlp/releases/download/${tag}`;
 const ytSum = (await text(`${ytBase}/SHA2-256SUMS`)).split('\n').map((l) => l.trim().split(/\s+/)).find((p) => p[1] === target.ytdlp);
 if (!ytSum) throw new Error(`No checksum for ${target.ytdlp}`);
-const ytFile = await download(`${ytBase}/${target.ytdlp}`, path.join(work, target.ytdlp));
-verify(ytFile, ytSum[0]);
-place(ytFile, 'yt-dlp');
+const ytArchive = await download(`${ytBase}/${target.ytdlp}`, path.join(work, target.ytdlp));
+verify(ytArchive, ytSum[0]);
+const ytDir = path.join(out, 'yt-dlp');
+extract(ytArchive, ytDir);
+if (!fs.existsSync(ytBin)) {
+  for (const alt of ['yt-dlp_macos', 'yt-dlp_linux', 'yt-dlp_linux_aarch64']) {
+    const candidate = path.join(ytDir, alt);
+    if (fs.existsSync(candidate)) {
+      fs.renameSync(candidate, ytBin);
+      break;
+    }
+  }
+}
+fs.chmodSync(ytBin, 0o755);
 fs.writeFileSync(path.join(out, 'yt-dlp-version.txt'), tag);
 
-// ffmpeg + ffprobe: static GPL builds.
+// ffmpeg + ffprobe: GPL builds.
 if (target.ffmpeg.archive) {
   const archive = await download(target.ffmpeg.archive, path.join(work, path.basename(target.ffmpeg.archive)));
   extract(archive, path.join(work, 'ffmpeg'));
@@ -129,11 +144,24 @@ if (denoSum) verify(denoZip, denoSum[0]);
 extract(denoZip, path.join(work, 'deno'));
 place(find(path.join(work, 'deno'), exe('deno')), 'deno');
 
-// Unsigned helper binaries won't run on Apple Silicon; give them an ad-hoc signature.
+// Unsigned helper binaries and shared libraries won't run on Apple Silicon; give them an ad-hoc signature.
+function signTree(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isDirectory()) signTree(full);
+    else if (/\.(dylib|so)$/.test(entry.name) || (fs.statSync(full).mode & 0o111) !== 0) {
+      try { execFileSync('codesign', ['--force', '--sign', '-', full]); } catch {}
+    }
+  }
+}
 if (triple.includes('apple') && process.platform === 'darwin') {
-  for (const f of wanted) execFileSync('codesign', ['--force', '--sign', '-', f]);
+  signTree(out);
+}
+if (triple === hostTriple) {
+  execFileSync(ytBin, ['--version'], { stdio: 'ignore' });
 }
 
-fs.writeFileSync(stampFile, triple);
+fs.writeFileSync(stampFile, stampValue);
 fs.rmSync(work, { recursive: true, force: true });
 console.log(`fetch-deps: tools for ${triple} are ready in ${path.relative(root, out)}`);

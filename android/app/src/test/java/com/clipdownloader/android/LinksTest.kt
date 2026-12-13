@@ -6,10 +6,12 @@ import com.clipdownloader.android.Links.TIKTOK
 import com.clipdownloader.android.Links.YOUTUBE
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
-// Same cases as the desktop links.rs tests.
+// Same cases as the desktop links.rs and download.rs tests.
 class LinksTest {
     private fun n(s: String) = Links.normalize(s)!!
 
@@ -37,6 +39,19 @@ class LinksTest {
         assertTrue(Links.isCollection("https://www.tiktok.com/@someone"))
         assertFalse(Links.isCollection("https://www.tiktok.com/@someone/video/7106594312292453675"))
         assertFalse(Links.isCollection("https://www.instagram.com/reel/CqJ8fFPOZ9J/"))
+    }
+
+    @Test
+    fun parsesAfterMoveMetadata() {
+        val h264 = DownloadJob.parseResultLine("/data/work/Mock Video.mp4\tavc1.640028\tmp4a.40.2\t12.5\t1080", false)
+        assertEquals(File("/data/work/Mock Video.mp4"), h264.file)
+        assertEquals(DownloadJob.MediaInfo("h264", mutableListOf("aac"), 12.5, 1080), h264.info)
+
+        val generic = DownloadJob.parseResultLine("/data/work/clip.mp4\tNA\tNA\tNA\tNA", false)
+        assertNull(generic.info)
+
+        val vp9 = DownloadJob.parseResultLine("/data/work/4k.webm\tvp9\topus\t60.0\t2160", false)
+        assertEquals(DownloadJob.MediaInfo("vp9", mutableListOf("opus"), 60.0, 2160), vp9.info)
     }
 
     @Test

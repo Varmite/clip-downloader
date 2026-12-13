@@ -501,9 +501,10 @@ dependencies = [
 
 [[package]]
 name = "clip-downloader"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "dunce",
+ "flate2",
  "libc",
  "regex",
  "serde",

@@ -16,73 +16,83 @@ static VIDEO_FILE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\.(mp4|m4v|webm|mkv|mov|avi|flv|wmv|3gp|m3u8|mpd)$").unwrap());
 static TIKTOK_PROFILE: LazyLock<Regex> = LazyLock::new(|| Regex::new("^/@[^/]+/?$").unwrap());
 
-/// Turns pasted text into a full http(s) link, or None if it can't be one.
-pub fn normalize(text: &str) -> Option<String> {
+pub struct Analyzed {
+    pub url: String,
+    pub site: Option<&'static str>,
+    pub video_id: Option<String>,
+    pub collection: bool,
+}
+
+fn is_host(h: &str, domain: &str) -> bool {
+    h == domain || h.len() > domain.len() && h.ends_with(domain) && h.as_bytes()[h.len() - domain.len() - 1] == b'.'
+}
+
+/// Parses and classifies pasted text in a single pass, or None if it isn't a web link.
+pub fn analyze(text: &str) -> Option<Analyzed> {
     let t = text.trim();
     if t.is_empty() || t.len() > 2000 || t.chars().any(char::is_whitespace) {
         return None;
     }
     let has_scheme = |p: &str| t.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p));
-    let s = if has_scheme("http://") || has_scheme("https://") { t.to_string() } else { format!("https://{t}") };
-    let u = Url::parse(&s).ok()?;
-    if !u.host_str()?.contains('.') {
+    let url = if has_scheme("http://") || has_scheme("https://") { t.to_string() } else { format!("https://{t}") };
+    let u = Url::parse(&url).ok()?;
+    let raw_host = u.host_str()?;
+    if !raw_host.contains('.') {
         return None;
     }
-    Some(s)
-}
-
-fn is_host(h: &str, domain: &str) -> bool {
-    h == domain || h.ends_with(&format!(".{domain}"))
-}
-
-/// Works out which site a link is from: YouTube, TikTok, Instagram, a direct video file, or None for anything else.
-pub fn platform(url: &str) -> Option<&'static str> {
-    let u = Url::parse(url).ok()?;
-    let h = u.host_str()?.to_ascii_lowercase();
-    if h == "youtu.be" || is_host(&h, "youtube.com") || is_host(&h, "youtube-nocookie.com") {
+    let h = raw_host.to_ascii_lowercase();
+    let path = u.path();
+    let site = if h == "youtu.be" || is_host(&h, "youtube.com") || is_host(&h, "youtube-nocookie.com") {
         Some(YOUTUBE)
     } else if is_host(&h, "tiktok.com") {
         Some(TIKTOK)
     } else if is_host(&h, "instagram.com") || h == "instagr.am" {
         Some(INSTAGRAM)
-    } else if VIDEO_FILE.is_match(u.path()) {
+    } else if VIDEO_FILE.is_match(path) {
         Some(DIRECT)
     } else {
         None
-    }
-}
-
-pub fn is_youtube(url: &str) -> bool {
-    platform(url) == Some(YOUTUBE)
-}
-
-pub fn video_id(url: &str) -> Option<String> {
-    if !is_youtube(url) {
-        return None;
-    }
-    let u = Url::parse(url).ok()?;
-    let capture = |re: &Regex| re.captures(u.path()).map(|c| c[1].to_string());
-    if u.host_str()? == "youtu.be" {
-        return capture(&SHORT_ID);
-    }
-    u.query_pairs()
-        .find(|(k, v)| k == "v" && ID.is_match(v))
-        .map(|(_, v)| v.into_owned())
-        .or_else(|| capture(&PATH_ID))
-}
-
-/// A link that isn't a single video: a YouTube playlist or channel, or a TikTok profile.
-pub fn is_collection(url: &str) -> bool {
-    match platform(url) {
-        Some(YOUTUBE) => video_id(url).is_none(),
-        Some(TIKTOK) => Url::parse(url).is_ok_and(|u| TIKTOK_PROFILE.is_match(u.path())),
+    };
+    let video_id = if site == Some(YOUTUBE) {
+        let capture = |re: &Regex| re.captures(path).map(|c| c[1].to_string());
+        if h == "youtu.be" {
+            capture(&SHORT_ID)
+        } else {
+            u.query_pairs()
+                .find(|(k, v)| k == "v" && ID.is_match(v))
+                .map(|(_, v)| v.into_owned())
+                .or_else(|| capture(&PATH_ID))
+        }
+    } else {
+        None
+    };
+    let collection = match site {
+        Some(YOUTUBE) => video_id.is_none(),
+        Some(TIKTOK) => TIKTOK_PROFILE.is_match(path),
         _ => false,
-    }
+    };
+    Some(Analyzed { url, site, video_id, collection })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn normalize(text: &str) -> Option<String> {
+        analyze(text).map(|a| a.url)
+    }
+
+    fn platform(url: &str) -> Option<&'static str> {
+        analyze(url).and_then(|a| a.site)
+    }
+
+    fn video_id(url: &str) -> Option<String> {
+        analyze(url).and_then(|a| a.video_id)
+    }
+
+    fn is_collection(url: &str) -> bool {
+        analyze(url).is_some_and(|a| a.collection)
+    }
 
     #[test]
     fn detects_sites() {

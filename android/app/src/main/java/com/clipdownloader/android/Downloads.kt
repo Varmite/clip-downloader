@@ -43,13 +43,14 @@ object Downloads {
     private var lastNotified = 0L
 
     /** Starts looking up a link's details; true if that link is already being looked up. */
-    fun inspect(url: String?): Boolean {
+    fun inspect(analyzed: Links.Analyzed?): Boolean {
+        val url = analyzed?.url
         if (url != null && prefetch?.url == url) return true
         prefetch?.cancel()
         prefetch = null
         info = null
-        if (url != null && !Links.isCollection(url)) {
-            prefetch = Prefetch(url) { i ->
+        if (analyzed != null && !analyzed.collection) {
+            prefetch = Prefetch(analyzed.url, analyzed.site) { i ->
                 main.post {
                     if (prefetch?.url == i.url) {
                         info = i
@@ -64,7 +65,14 @@ object Downloads {
     /** Starts a download; returns an error message if it can't. */
     fun start(context: Context, o: Options): String? {
         if (job != null) return "A download is already running."
-        val pf = prefetch?.takeIf { it.url == o.url }
+        val pf = prefetch?.takeIf { it.url == o.url }?.let { p ->
+            // If prefetch just started (<250 ms ago), cancel it so Download runs one yt-dlp pass instead of two.
+            if (!p.isReady && SystemClock.elapsedRealtime() - p.started < 250) {
+                p.cancel()
+                prefetch = null
+                null
+            } else p
+        }
         var last = 0L
         // Called for every progress line; refresh the screen at most ~15 times a second.
         val j = DownloadJob(o) { text, pm ->

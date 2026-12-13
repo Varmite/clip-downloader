@@ -8,7 +8,8 @@ static ENGINE: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
 
 pub fn resolve() {
     let p = paths::get();
-    let mut best_exe = p.bin.join(exe("yt-dlp"));
+    let onedir = p.bin.join("yt-dlp").join(exe("yt-dlp"));
+    let mut best_exe = if onedir.exists() { onedir } else { p.bin.join(exe("yt-dlp")) };
     let mut best_ver = read_version(&p.bin.join("yt-dlp-version.txt")).unwrap_or_default();
     if let Ok(entries) = fs::read_dir(p.engine_root()) {
         for dir in entries.flatten().map(|e| e.path()).filter(|d| d.is_dir()) {

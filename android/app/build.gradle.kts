@@ -11,8 +11,8 @@ android {
         // shortcut: Android 10+ only, so saving needs no storage permission (MediaStore / folder picker). Add a legacy path to go lower.
         minSdk = 29
         targetSdk = 36
-        versionCode = 2010
-        versionName = "2.1.0"
+        versionCode = 2020
+        versionName = "2.2.0"
     }
 
     // One small APK per CPU type instead of one big one with every type inside.

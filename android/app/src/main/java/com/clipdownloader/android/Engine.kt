@@ -25,20 +25,31 @@ object Engine {
         private set
     private val counter = AtomicLong()
 
-    /** Once per process. Unpacking Python and ffmpeg takes a few seconds on first launch, so it runs in the background. */
+    /** Once per process. Moves old work leftovers aside off the UI thread and unpacks Python/ffmpeg in the background. */
     fun setup(context: Context, onVersion: () -> Unit) {
         if (::app.isInitialized) return
         app = context.applicationContext
+        // Kick off SharedPreferences async load immediately before views query settings.
+        prefs
         work = File(app.filesDir, "work")
-        work.deleteRecursively() // leftovers from a run that was killed
+        val stale = if (work.exists()) File(app.filesDir, "work-old-${System.nanoTime()}").takeIf { work.renameTo(it) } else null
         work.mkdirs()
         thread {
+            stale?.deleteRecursively()
+            app.filesDir.listFiles()?.filter { it.name.startsWith("work-old-") }?.forEach { it.deleteRecursively() }
             runCatching { ready() }
             version = YoutubeDL.version(app) ?: runCatching {
                 YoutubeDL.execute(YoutubeDLRequest(emptyList()).addOption("--version")).out.trim()
             }.getOrDefault("")
             onVersion()
-            if (System.currentTimeMillis() - prefs.getLong("lastUpdateCheck", 0) > 12 * 3600_000L && update()) onVersion()
+            // Defer encoder probing and update checks so cold start and immediate link shares have zero contention.
+            Thread.sleep(3_000)
+            if (Downloads.job == null && Downloads.prefetch == null && !prefs.contains("encoder")) {
+                runCatching { encoder() }
+            }
+            if (Downloads.job == null && System.currentTimeMillis() - prefs.getLong("lastUpdateCheck", 0) > 12 * 3600_000L && update()) {
+                onVersion()
+            }
         }
     }
 
@@ -99,7 +110,7 @@ object Engine {
 
     /** The phone's hardware H.264 encoder if it works through ffmpeg, else x264. Tested once, then remembered. */
     fun encoder(): String = prefs.getString("encoder", null) ?: run {
-        val test = listOf("-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=640x360:d=0.2", "-frames:v", "3") +
+        val test = listOf("-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=640x360:d=0.05", "-frames:v", "1") +
             encoderArgs(HARDWARE, 360) + listOf("-f", "null", "-")
         val works = runCatching {
             val p = tool("ffmpeg", test).start()

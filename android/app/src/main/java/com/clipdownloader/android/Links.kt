@@ -16,48 +16,54 @@ object Links {
     private val VIDEO_FILE = Regex("\\.(mp4|m4v|webm|mkv|mov|avi|flv|wmv|3gp|m3u8|mpd)$", RegexOption.IGNORE_CASE)
     private val TIKTOK_PROFILE = Regex("^/@[^/]+/?$")
 
+    class Analyzed(val url: String, val site: String?, val videoId: String?, val collection: Boolean)
+
     private fun parse(url: String): URL? = runCatching { URL(url) }.getOrNull()
 
-    /** Turns pasted text into a full http(s) link, or null if it can't be one. */
-    fun normalize(text: String): String? {
+    private fun isHost(h: String, domain: String) =
+        h == domain || (h.length > domain.length && h.endsWith(domain) && h[h.length - domain.length - 1] == '.')
+
+    /** Parses and classifies pasted text in a single pass, or null if it isn't a web link. */
+    fun analyze(text: String): Analyzed? {
         val t = text.trim()
         if (t.isEmpty() || t.length > 2000 || t.any { it.isWhitespace() }) return null
-        val s = if (t.startsWith("http://", true) || t.startsWith("https://", true)) t else "https://$t"
-        val host = parse(s)?.host ?: return null
-        return if (host.contains('.')) s else null
-    }
-
-    private fun isHost(h: String, domain: String) = h == domain || h.endsWith(".$domain")
-
-    fun platform(url: String): String? {
+        val url = if (t.startsWith("http://", true) || t.startsWith("https://", true)) t else "https://$t"
         val u = parse(url) ?: return null
-        val h = u.host.lowercase()
-        return when {
+        val rawHost = u.host ?: return null
+        if (!rawHost.contains('.')) return null
+        val h = rawHost.lowercase()
+        val path = u.path.ifEmpty { "/" }
+        val site = when {
             h == "youtu.be" || isHost(h, "youtube.com") || isHost(h, "youtube-nocookie.com") -> YOUTUBE
             isHost(h, "tiktok.com") -> TIKTOK
             isHost(h, "instagram.com") || h == "instagr.am" -> INSTAGRAM
-            VIDEO_FILE.containsMatchIn(u.path) -> DIRECT
+            VIDEO_FILE.containsMatchIn(path) -> DIRECT
             else -> null
         }
+        val vid = if (site != YOUTUBE) null else if (h == "youtu.be") {
+            SHORT_ID.find(path)?.groupValues?.get(1)
+        } else {
+            u.query?.split('&')?.firstNotNullOfOrNull { kv ->
+                kv.split('=', limit = 2).takeIf { it.size == 2 && it[0] == "v" && ID.matches(it[1]) }?.get(1)
+            } ?: PATH_ID.find(path)?.groupValues?.get(1)
+        }
+        val collection = when (site) {
+            YOUTUBE -> vid == null
+            TIKTOK -> TIKTOK_PROFILE.matches(path)
+            else -> false
+        }
+        return Analyzed(url, site, vid, collection)
     }
 
-    fun videoId(url: String): String? {
-        if (platform(url) != YOUTUBE) return null
-        val u = parse(url) ?: return null
-        val path = u.path.ifEmpty { "/" }
-        if (u.host.equals("youtu.be", true)) return SHORT_ID.find(path)?.groupValues?.get(1)
-        val v = u.query?.split('&')?.firstNotNullOfOrNull { kv ->
-            kv.split('=', limit = 2).takeIf { it.size == 2 && it[0] == "v" && ID.matches(it[1]) }?.get(1)
-        }
-        return v ?: PATH_ID.find(path)?.groupValues?.get(1)
-    }
+    /** Turns pasted text into a full http(s) link, or null if it can't be one. */
+    fun normalize(text: String): String? = analyze(text)?.url
+
+    fun platform(url: String): String? = analyze(url)?.site
+
+    fun videoId(url: String): String? = analyze(url)?.videoId
 
     /** A link that isn't a single video: a YouTube playlist or channel, or a TikTok profile. */
-    fun isCollection(url: String): Boolean = when (platform(url)) {
-        YOUTUBE -> videoId(url) == null
-        TIKTOK -> parse(url)?.path?.let { TIKTOK_PROFILE.matches(it) } == true
-        else -> false
-    }
+    fun isCollection(url: String): Boolean = analyze(url)?.collection == true
 }
 
 /** Turns yt-dlp's error lines into short messages people can act on (desktop errors.rs). */

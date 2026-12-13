@@ -18,6 +18,7 @@ import android.os.Bundle
 import android.provider.DocumentsContract
 import android.text.Editable
 import android.text.TextWatcher
+import android.util.LruCache
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.AdapterView
@@ -59,7 +60,8 @@ class MainActivity : Activity(), Downloads.Ui {
     private var collection = false
     private var thumbUrl: String? = null
     private var lastLength = 0
-    private val debounce = Runnable { onUrlChanged() }
+    private var debouncePending = false
+    private val debounce = Runnable { debouncePending = false; onUrlChanged() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -88,6 +90,7 @@ class MainActivity : Activity(), Downloads.Ui {
                 val pasted = kotlin.math.abs(s.length - lastLength) > 5
                 lastLength = s.length
                 url.removeCallbacks(debounce)
+                debouncePending = !pasted
                 if (pasted) onUrlChanged() else url.postDelayed(debounce, 400)
             }
         })
@@ -126,7 +129,7 @@ class MainActivity : Activity(), Downloads.Ui {
         val text = clipText()?.trim() ?: return
         if (text.isEmpty() || text == Downloads.lastClipboard || text.length > 500 || text == url.text.toString().trim()) return
         Downloads.lastClipboard = text
-        if (Links.normalize(text)?.let(Links::platform) != null) setUrl(text)
+        if (Links.analyze(text)?.site != null) setUrl(text)
     }
 
     /** "Share" from another app: the text often has words around the link, so take the link out of it. */
@@ -145,21 +148,22 @@ class MainActivity : Activity(), Downloads.Ui {
         url.setSelection(url.length())
         lastLength = url.length()
         url.removeCallbacks(debounce)
+        debouncePending = false
         onUrlChanged()
         download.requestFocus()
     }
 
     private fun onUrlChanged(redraw: Boolean = false) {
-        val u = Links.normalize(url.text.toString())
-        if (Downloads.inspect(u) && !redraw) return
-        current = u
-        collection = u != null && Links.isCollection(u)
-        val site = u?.let(Links::platform)
+        val a = Links.analyze(url.text.toString())
+        if (Downloads.inspect(a) && !redraw) return
+        current = a?.url
+        collection = a?.collection == true
+        val site = a?.site
         setSite(site)
-        setThumb(u?.let(Links::videoId)?.let { "https://i.ytimg.com/vi/$it/mqdefault.jpg" })
+        setThumb(a?.videoId?.let { "https://i.ytimg.com/vi/$it/mqdefault.jpg" })
         setDuration(null)
         when {
-            u == null -> showInfo(EMPTY_TITLE, EMPTY_META)
+            a == null -> showInfo(EMPTY_TITLE, EMPTY_META)
             collection -> showInfo(
                 "${if (site == Links.TIKTOK) "TikTok profile" else "Playlist or channel"} link",
                 "Every video in it will be downloaded into a subfolder.",
@@ -193,11 +197,20 @@ class MainActivity : Activity(), Downloads.Ui {
     private fun setThumb(src: String?) {
         if (src == thumbUrl && (src == null || thumb.visibility == View.VISIBLE)) return
         thumbUrl = src
+        if (src == null) {
+            thumb.visibility = View.GONE
+            thumb.setImageDrawable(null)
+            return
+        }
+        thumbs.get(src)?.let {
+            thumb.setImageBitmap(it)
+            thumb.visibility = View.VISIBLE
+            return
+        }
         thumb.visibility = View.GONE
         thumb.setImageDrawable(null)
-        if (src == null) return
         thread {
-            val bmp = loadBitmap(src)
+            val bmp = loadBitmap(src)?.also { thumbs.put(src, it) }
             runOnUiThread {
                 if (thumbUrl != src) return@runOnUiThread
                 if (bmp == null) thumbUrl = null
@@ -285,8 +298,11 @@ class MainActivity : Activity(), Downloads.Ui {
 
     // ---- Download
     private fun startDownload() {
-        url.removeCallbacks(debounce)
-        onUrlChanged()
+        if (debouncePending || (url.text.isNotBlank() && current == null)) {
+            url.removeCallbacks(debounce)
+            debouncePending = false
+            onUrlChanged()
+        }
         val u = current ?: run {
             setStatus("Paste a YouTube, TikTok or Instagram link first.", "error")
             url.requestFocus()
@@ -342,6 +358,7 @@ class MainActivity : Activity(), Downloads.Ui {
             "Audio only, best quality MP3.",
             "Audio only, original quality, fastest.",
         )
+        private val thumbs = LruCache<String, Bitmap>(8)
 
         /** Downloads a thumbnail, scaled down so a large one doesn't waste memory. */
         private fun loadBitmap(src: String): Bitmap? = runCatching {
