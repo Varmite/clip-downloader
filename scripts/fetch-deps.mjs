@@ -20,13 +20,14 @@ const triple = process.env.TAURI_ENV_TARGET_TRIPLE || hostTriple;
 const FFMPEG_BUILDS = 'https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest';
 const MAC_FFMPEG = 'https://ffmpeg.martin-riedl.de/redirect/latest/macos';
 const targets = {
-  // Unpacked (--onedir) yt-dlp archives skip PyInstaller's ~1.5-2 s per-run temp extraction.
+  // Unpacked (--onedir) yt-dlp archives skip PyInstaller's ~1.5-2 s per-run temp extraction on Windows and macOS.
+  // shortcut: Linux bundles single-file yt-dlp because AppImage's linuxdeploy scans every .so under usr/lib; updater still installs onedir.
   // The shared Windows FFmpeg build is ~150 MB smaller than the static one (its DLLs sit next to the exes).
   'x86_64-pc-windows-msvc': { ytdlp: 'yt-dlp_win.zip', ffmpeg: { archive: `${FFMPEG_BUILDS}/ffmpeg-master-latest-win64-gpl-shared.zip` } },
   'aarch64-apple-darwin': { ytdlp: 'yt-dlp_macos.zip', ffmpeg: { mac: `${MAC_FFMPEG}/arm64/release` } },
   'x86_64-apple-darwin': { ytdlp: 'yt-dlp_macos.zip', ffmpeg: { mac: `${MAC_FFMPEG}/amd64/release` } },
-  'x86_64-unknown-linux-gnu': { ytdlp: 'yt-dlp_linux.zip', ffmpeg: { archive: `${FFMPEG_BUILDS}/ffmpeg-master-latest-linux64-gpl.tar.xz` } },
-  'aarch64-unknown-linux-gnu': { ytdlp: 'yt-dlp_linux_aarch64.zip', ffmpeg: { archive: `${FFMPEG_BUILDS}/ffmpeg-master-latest-linuxarm64-gpl.tar.xz` } },
+  'x86_64-unknown-linux-gnu': { ytdlp: 'yt-dlp_linux', ffmpeg: { archive: `${FFMPEG_BUILDS}/ffmpeg-master-latest-linux64-gpl.tar.xz` } },
+  'aarch64-unknown-linux-gnu': { ytdlp: 'yt-dlp_linux_aarch64', ffmpeg: { archive: `${FFMPEG_BUILDS}/ffmpeg-master-latest-linuxarm64-gpl.tar.xz` } },
 };
 const target = targets[triple];
 if (!target) {
@@ -36,9 +37,10 @@ if (!target) {
 
 const windows = triple.includes('windows');
 const exe = (name) => (windows ? `${name}.exe` : name);
+const onedir = target.ytdlp.endsWith('.zip');
 const stampFile = path.join(root, 'src-tauri', 'target', 'deps-target.txt');
-const stampValue = `${triple}-onedir`;
-const ytBin = path.join(out, 'yt-dlp', exe('yt-dlp'));
+const stampValue = onedir ? `${triple}-onedir` : triple;
+const ytBin = onedir ? path.join(out, 'yt-dlp', exe('yt-dlp')) : path.join(out, exe('yt-dlp'));
 const wanted = [ytBin, ...['ffmpeg', 'ffprobe', 'deno'].map((n) => path.join(out, exe(n)))];
 const ready = fs.existsSync(stampFile) && fs.readFileSync(stampFile, 'utf8').replace(/^\uFEFF/, '').trim() === stampValue && wanted.every((f) => fs.existsSync(f));
 if (ready && !process.argv.includes('--force')) {
@@ -95,27 +97,31 @@ function place(from, name) {
   fs.chmodSync(dest, 0o755);
 }
 
-// yt-dlp: latest unpacked (--onedir) release, checked against its published SHA-256 sums.
+// yt-dlp: latest release, checked against its published SHA-256 sums.
 const latest = await fetch('https://github.com/yt-dlp/yt-dlp/releases/latest', { redirect: 'manual' });
 const tag = (latest.headers.get('location') || '').split('/tag/')[1];
 if (!tag) throw new Error('Could not find the latest yt-dlp release');
 const ytBase = `https://github.com/yt-dlp/yt-dlp/releases/download/${tag}`;
 const ytSum = (await text(`${ytBase}/SHA2-256SUMS`)).split('\n').map((l) => l.trim().split(/\s+/)).find((p) => p[1] === target.ytdlp);
 if (!ytSum) throw new Error(`No checksum for ${target.ytdlp}`);
-const ytArchive = await download(`${ytBase}/${target.ytdlp}`, path.join(work, target.ytdlp));
-verify(ytArchive, ytSum[0]);
-const ytDir = path.join(out, 'yt-dlp');
-extract(ytArchive, ytDir);
-if (!fs.existsSync(ytBin)) {
-  for (const alt of ['yt-dlp_macos', 'yt-dlp_linux', 'yt-dlp_linux_aarch64']) {
-    const candidate = path.join(ytDir, alt);
-    if (fs.existsSync(candidate)) {
-      fs.renameSync(candidate, ytBin);
-      break;
+const ytFile = await download(`${ytBase}/${target.ytdlp}`, path.join(work, target.ytdlp));
+verify(ytFile, ytSum[0]);
+if (onedir) {
+  const ytDir = path.join(out, 'yt-dlp');
+  extract(ytFile, ytDir);
+  if (!fs.existsSync(ytBin)) {
+    for (const alt of ['yt-dlp_macos', 'yt-dlp_linux', 'yt-dlp_linux_aarch64']) {
+      const candidate = path.join(ytDir, alt);
+      if (fs.existsSync(candidate)) {
+        fs.renameSync(candidate, ytBin);
+        break;
+      }
     }
   }
+  fs.chmodSync(ytBin, 0o755);
+} else {
+  place(ytFile, 'yt-dlp');
 }
-fs.chmodSync(ytBin, 0o755);
 fs.writeFileSync(path.join(out, 'yt-dlp-version.txt'), tag);
 
 // ffmpeg + ffprobe: GPL builds.
