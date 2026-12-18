@@ -120,7 +120,8 @@ impl Prefetch {
 
     fn fetch(&self) -> Info {
         let mut info = Info { url: self.url.clone(), ..Default::default() };
-        for attempt in 0..2 {
+        let mut attempt = 0;
+        loop {
             if self.is_canceled() {
                 break;
             }
@@ -159,7 +160,10 @@ impl Prefetch {
                 }
                 Err(e) => info.error = Some(format!("Couldn't start yt-dlp: {e}")),
             }
-            if !info.error.as_deref().is_some_and(errors::is_format_error) {
+            let err = info.error.as_deref().unwrap_or_default();
+            if attempt == 0 && errors::is_format_error(err) {
+                attempt = 1;
+            } else if !process::try_next_cookies(err) {
                 break;
             }
         }

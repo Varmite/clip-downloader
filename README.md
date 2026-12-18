@@ -82,7 +82,7 @@ The first run downloads yt-dlp, ffmpeg and deno for your platform into `src-taur
 Bump `version` in `package.json`, `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, then push a tag:
 
 ```sh
-git tag v2.2.0 && git push origin v2.2.0
+git tag v2.2.1 && git push origin v2.2.1
 ```
 
 GitHub Actions builds the Windows, macOS and Linux installers and publishes them as a release.

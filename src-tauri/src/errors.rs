@@ -16,6 +16,15 @@ pub fn is_format_error(e: &str) -> bool {
     any(e, &["Requested format is not available", "No video formats found", "Only images are available"])
 }
 
+pub fn is_bot_check(e: &str) -> bool {
+    has(e, "not a bot")
+}
+
+/// yt-dlp couldn't read a browser's cookies (not installed, database locked, or encrypted).
+pub fn is_cookie_error(e: &str) -> bool {
+    any(e, &["cookies database", "cookie database", "DPAPI", "keyring", "decrypt"])
+}
+
 pub fn is_permanent_error(e: &str) -> bool {
     any(
         e,
@@ -31,8 +40,8 @@ pub fn friendly_error(e: &str) -> String {
     if e.is_empty() {
         return msg("Download failed. Click \"Show log\" for details.");
     }
-    if has(e, "not a bot") {
-        return msg("YouTube wants to confirm you're not a bot. Wait a few minutes and try again.");
+    if is_bot_check(e) || is_cookie_error(e) {
+        return msg("YouTube wants to confirm you're not a bot. Sign in to YouTube in Firefox (or close your browser), then try again.");
     }
     if any(e, &["login required", "rate-limit reached", "empty media response", "log in"]) {
         return msg("The site wants you to sign in to see this. It may be private, or try again in a few minutes.");

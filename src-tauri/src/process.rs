@@ -4,6 +4,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub type LineFn<'a> = &'a (dyn Fn(&str) + Sync);
 
@@ -172,6 +173,23 @@ fn read_lines(r: impl Read, f: LineFn) {
     }
 }
 
+/// Browsers whose cookies get YouTube past its bot check; Firefox first since Chromium cookies are often locked or app-bound encrypted on Windows.
+const BROWSERS: [&str; 6] = ["firefox", "edge", "chrome", "brave", "opera", "vivaldi"];
+/// 1-based index into BROWSERS that yt-dlp reads cookies from; 0 = none (the default, until YouTube asks for a bot check).
+static COOKIES: AtomicUsize = AtomicUsize::new(0);
+
+/// After a bot check, or a browser whose cookies couldn't be read, moves on to the next browser.
+/// Returns true if the caller should retry; false (and back to no cookies) once every browser was tried.
+pub fn try_next_cookies(err: &str) -> bool {
+    let cur = COOKIES.load(Ordering::SeqCst);
+    if !crate::errors::is_bot_check(err) && !(cur > 0 && crate::errors::is_cookie_error(err)) {
+        return false;
+    }
+    let next = if cur >= BROWSERS.len() { 0 } else { cur + 1 };
+    // Losing the race means another run already switched browsers: retry with that one.
+    COOKIES.compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst).is_err() || next != 0
+}
+
 /// yt-dlp arguments every run shares.
 pub fn ytdlp_args(skip_hls: bool) -> Vec<String> {
     let p = crate::paths::get();
@@ -187,6 +205,10 @@ pub fn ytdlp_args(skip_hls: bool) -> Vec<String> {
         a.push(format!("deno:{}", p.deno().display()));
     }
     a.extend(["--js-runtimes".into(), "node".into()]);
+    let c = COOKIES.load(Ordering::SeqCst);
+    if c > 0 {
+        a.extend(["--cookies-from-browser".into(), BROWSERS[c - 1].into()]);
+    }
     // HLS manifests are only needed for live streams; skipping them saves about a second.
     if skip_hls {
         a.extend(["--extractor-args".into(), "youtube:skip=hls".into()]);
@@ -200,5 +222,22 @@ pub fn quote(arg: &str) -> String {
         arg.to_string()
     } else {
         format!("\"{}\"", arg.replace('"', "\\\""))
+    }
+}
+
+#[cfg(test)]
+mod cookie_tests {
+    #[test]
+    fn cycles_browsers_on_bot_check() {
+        let bot = "ERROR: [youtube] x: Sign in to confirm you’re not a bot";
+        assert!(!super::try_next_cookies("ERROR: Private video"));
+        assert!(super::try_next_cookies(bot));
+        assert_eq!(super::COOKIES.load(super::Ordering::SeqCst), 1); // firefox
+        assert!(super::try_next_cookies("ERROR: could not find firefox cookies database"));
+        for _ in 0..4 {
+            assert!(super::try_next_cookies(bot));
+        }
+        assert!(!super::try_next_cookies(bot)); // all six tried: give up and drop cookies
+        assert_eq!(super::COOKIES.load(super::Ordering::SeqCst), 0);
     }
 }

@@ -211,7 +211,10 @@ impl DownloadJob {
             }
 
             let err = self.last_error.lock().unwrap().clone().unwrap_or_default();
-            if mode == 0 {
+            if process::try_next_cookies(&err) {
+                self.log("YouTube asked for a bot check, retrying with browser cookies");
+                mode = mode.max(1);
+            } else if mode == 0 {
                 mode = 1;
             } else if mode == 1 && errors::is_format_error(&err) {
                 mode = 2;
